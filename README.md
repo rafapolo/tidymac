@@ -102,7 +102,8 @@ file inside, not the folder date).
 
 **Browsers** — Safari, Chrome, Chrome Canary, Chromium, Brave, Edge, Vivaldi,
 Opera, Arc, Dia, Firefox, Zen, LibreWolf, Tor, Orion. Chromium-family browsers
-are cleaned across *every* profile. Google Updater's download cache too.
+are cleaned across *every* profile. Google Updater's download cache too, and
+terminal-browser's profile caches while it is closed.
 
 **Dev** — JS/Node (npm, yarn, pnpm store prune, bun, Vite, Webpack, Turbo,
 Cypress, Puppeteer, esbuild, Nx, nvm), JVM (Gradle, Maven), Python (pip,
@@ -117,8 +118,9 @@ per-project undo snapshots once 30 days stale.
 **IDEs & Editors** — Xcode (DerivedData, Archives, DocCache, device logs and
 device support), iOS Simulator, Android Studio + SDK, JetBrains, VS Code,
 Cursor, Windsurf, Zed, Sublime Text, Neovim, CocoaPods, Flutter, simulator
-runtimes unused for 90 days, and the old extension versions VS Code-family
-editors have marked obsolete but never deleted.
+runtimes unused for 90 days, the old extension versions VS Code-family
+editors have marked obsolete but never deleted, and the language servers,
+Node and Prettier Zed downloads (only while Zed is closed; extensions stay).
 
 **Apps** — Slack, Discord, Signal, Notion, Obsidian, Postman, Insomnia, Claude,
 GitHub Desktop, LM Studio, Telegram, Spotify, Zoom, Teams, Steam, Dropbox,

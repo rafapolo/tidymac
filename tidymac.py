@@ -1515,6 +1515,34 @@ def _app_task(tid: str, name: str, subcat: str, paths: list[str], *apps: str) ->
     return _path_task(tid, name, subcat, paths) if any(map(_installed, apps)) else None
 
 
+def _running(*patterns: str) -> bool:
+    '''Whether any process command line contains one of patterns.'''
+    try:
+        return any(subprocess.run(['pgrep', '-f', p], capture_output=True,
+                                  timeout=10).returncode == 0 for p in patterns)
+    except (OSError, subprocess.SubprocessError):
+        return True  # can't tell: assume it is, and leave its files alone
+
+
+def _closed_app_task(tid: str, name: str, subcat: str, paths: list[str],
+                     check: str, *running: str) -> Task | None:
+    '''Path task for caches an app keeps open: runs only while the app is closed.
+
+    Included if check (a glob) matches; skipped at run time while any process
+    command line contains one of running.
+    '''
+    if not any(_iter_matches(check)):
+        return None
+
+    async def run(log: Callable[[str], None]) -> Result:
+        if _running(*running):
+            log(f'{name} is running — its caches stay until it is closed')
+            return Result(skipped=True, note='app running')
+        return await _clean_paths(paths, log)
+
+    return Task(tid, name, subcat, run, locks=_locks_for(paths))
+
+
 def _dir_task(tid: str, name: str, subcat: str, paths: list[str], check: str) -> Task | None:
     '''Path task included only if the given directory exists.'''
     return _path_task(tid, name, subcat, paths) if _expand(check).exists() else None
@@ -1738,6 +1766,12 @@ ALL_TASKS: list[Task] = [
         _app_task('chrome',   'Chrome',   'Browsers', _chromium('~/Library/Application Support/Google/Chrome', '~/Library/Caches/Google/Chrome'),                      '/Applications/Google Chrome.app'),
         _app_task('canary',   'Chrome Canary', 'Browsers', _chromium('~/Library/Application Support/Google/Chrome Canary', '~/Library/Caches/Google/Chrome Canary'),          '/Applications/Google Chrome Canary.app'),
         _app_task('chromium', 'Chromium', 'Browsers', _chromium('~/Library/Application Support/Chromium', '~/Library/Caches/Chromium'),                           '/Applications/Chromium.app'),
+        # terminal-browser: a Chromium profile in Application Support, whose
+        # HTTP, code and service-worker caches reach gigabytes.
+        _closed_app_task('termbrowser', 'terminal-browser', 'Browsers',
+                         _electron('~/Library/Application Support/terminal-browser-*'),
+                         '~/Library/Application Support/terminal-browser-*',
+                         '/terminal-browser/app/', 'Application Support/terminal-browser-'),
         _app_task('brave',    'Brave',    'Browsers', _chromium('~/Library/Application Support/BraveSoftware/Brave-Browser', '~/Library/Caches/BraveSoftware/Brave-Browser'),        '/Applications/Brave Browser.app'),
         _app_task('edge',     'Edge',     'Browsers', _chromium('~/Library/Application Support/Microsoft Edge', '~/Library/Caches/Microsoft Edge'),                     '/Applications/Microsoft Edge.app'),
         _app_task('vivaldi',  'Vivaldi',  'Browsers', _chromium('~/Library/Application Support/Vivaldi', '~/Library/Caches/Vivaldi'),                            '/Applications/Vivaldi.app'),
@@ -1883,6 +1917,13 @@ ALL_TASKS: list[Task] = [
         _app_task('cursor',   'Cursor',   'IDEs & Editors', [*_electron('~/Library/Application Support/Cursor'),   '~/Library/Application Support/Cursor/CachedData/*',   '~/Library/Application Support/Cursor/logs/*'],   '/Applications/Cursor.app'),
         _app_task('windsurf', 'Windsurf', 'IDEs & Editors', [*_electron('~/Library/Application Support/Windsurf'), '~/Library/Application Support/Windsurf/CachedData/*', '~/Library/Application Support/Windsurf/logs/*'], '/Applications/Windsurf.app'),
         _app_task('zed',      'Zed',      'IDEs & Editors', ['~/.cache/zed/*', '~/Library/Logs/Zed/*'],                                                                  '/Applications/Zed.app'),
+        # Language servers, Node and Prettier Zed downloads on its own and
+        # fetches again when a file needs them. Extensions stay: those you chose.
+        _closed_app_task('zedtools', 'Zed language servers', 'IDEs & Editors',
+                         ['~/Library/Application Support/Zed/languages/*',
+                          '~/Library/Application Support/Zed/node/*',
+                          '~/Library/Application Support/Zed/prettier/*'],
+                         '~/Library/Application Support/Zed/languages', '/Zed.app/'),
         _app_task('sublime',  'Sublime Text', 'IDEs & Editors', ['~/Library/Caches/com.sublimetext.4/*', '~/Library/Caches/com.sublimetext.3/*'],                        '/Applications/Sublime Text.app'),
         _dir_task('nvimcache','Neovim',   'IDEs & Editors', ['~/.cache/nvim/*'],                                                                                         '~/.cache/nvim'),
         _dir_task('androidsdk', 'Android SDK', 'IDEs & Editors', ['~/.android/cache/*', '~/.android/build-cache/*'],                                                    '~/.android'),
