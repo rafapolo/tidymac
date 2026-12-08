@@ -4,7 +4,7 @@
   --dry-run        size everything up, delete nothing, run no commands
   --headless       one line per task instead of the TUI (for launchd/cron)
   --clean-only     skip every upgrade, only clean
-  --snapshots      also thin Time Machine local snapshots (needs sudo)
+  --snapshots      also thin Time Machine local snapshots (asks for the sudo password once)
   --no-report      skip the JSON run report
   --install-agent  write a weekly launchd agent and exit
   --apps           report installed apps by size, last use and ~/Library data
@@ -13,7 +13,7 @@
   --claude-history DAYS  also delete Claude Code transcripts older than DAYS
 '''
 from __future__ import annotations
-import argparse, asyncio, contextlib, json, os, plistlib, re, shlex, signal, subprocess, sys, time
+import argparse, asyncio, contextlib, json, os, plistlib, pwd, re, shlex, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -65,6 +65,11 @@ CMD_TIMEOUT = 1800.0  # ordinary tool upgrades
 SLOW_TIMEOUT = 3600.0 # brew / macOS updates
 
 # Non-interactive, low-noise environment for every child process.
+# Whether the root-only snapshot task can run. Settled once in main(): sudo
+# needs no password, or the user authenticated up front. Children can never
+# prompt — their stdin is /dev/null.
+SUDO_OK = False
+
 _CHILD_ENV = {
     **os.environ,
     'NONINTERACTIVE': '1',
@@ -161,6 +166,11 @@ async def _run_cmd(cmd: Sequence[str], log: Callable[[str], None]) -> int:
     if DRY_RUN:
         log(f'[dry-run] would run: {" ".join(cmd)}')
         return 0
+    # sudo caches credentials per terminal session, so a sudo child must stay
+    # in ours to reuse the ticket from main(). It still gets its own process
+    # group, which is all the teardown below needs.
+    detach = ({'process_group': 0} if cmd[0] == 'sudo'
+              else {'start_new_session': True})
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -168,7 +178,7 @@ async def _run_cmd(cmd: Sequence[str], log: Callable[[str], None]) -> int:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env=_CHILD_ENV,
-            start_new_session=True,
+            **detach,
         )
     except (FileNotFoundError, NotADirectoryError):
         log(f'command not found: {cmd[0]}')
@@ -383,11 +393,8 @@ async def _clean_paths(
 async def _clean_old_logs(log: Callable[[str], None]) -> Result:
     cutoff = time.time() - 2592000  # 30 days
 
-    # /var/log is root-owned: without sudo every unlink there just EPERMs, so
-    # the walk was pure cost. Include it only when we can actually act on it.
+    # Only ~/Library/Logs: /var/log is root-owned, and tidymac never runs as root.
     roots = [HOME / 'Library/Logs']
-    if os.geteuid() == 0:
-        roots.append(Path('/var/log'))
 
     def _do() -> tuple[int, int]:
         freed = count = 0
@@ -1236,6 +1243,149 @@ async def _report_installers(log: Callable[[str], None]) -> Result:
     return _found(await _in_pool(_do), log, 'macOS installers')
 
 
+# Where upgraders and caches write as you. Anything root-owned in here was
+# left by a run under sudo, and makes the next upgrade fail with EACCES.
+_OWNED_DIRS = (
+    '~/.local', '~/.cache', '~/.config', '~/.npm', '~/.nvm', '~/.rvm', '~/.gem',
+    '~/.cargo', '~/.rustup', '~/.bun', '~/.deno', '~/.oh-my-zsh', '~/.vscode',
+    '~/.cursor', '~/Library/Caches', '~/Library/Logs',
+    '~/Library/Application Support/Code',
+    '/opt/homebrew', '/usr/local/Homebrew', '/usr/local/Cellar',
+)
+
+
+def _root_owned(bases: Iterable[str]) -> dict[str, int]:
+    '''Root-owned paths under bases, grouped by the base's direct child.
+
+    A root-owned directory is counted once and not entered: the fix is one
+    recursive chown of the group, whatever is inside.
+    '''
+    groups: dict[str, int] = {}
+    for base in bases:
+        base = str(_expand(base))
+        try:
+            st = os.lstat(base)
+        except OSError:
+            continue
+        if st.st_uid == 0:
+            groups[base] = groups.get(base, 0) + 1
+            continue
+        stack = [base]
+        while stack:
+            d = stack.pop()
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    try:
+                        uid = e.stat(follow_symlinks=False).st_uid
+                    except OSError:
+                        continue
+                    if uid == 0:
+                        rel = os.path.relpath(e.path, base).split(os.sep, 1)[0]
+                        top = os.path.join(base, rel)
+                        groups[top] = groups.get(top, 0) + 1
+                    elif e.is_dir(follow_symlinks=False):
+                        stack.append(e.path)
+    return groups
+
+
+def _chown_command(paths: Iterable[str]) -> str:
+    # Owner only: files root creates inherit the directory's group, so that is
+    # already right — and Homebrew's Cellar is group admin, not your own.
+    return (f'sudo chown -R {pwd.getpwuid(UID).pw_name} '
+            + ' '.join(shlex.quote(p) for p in sorted(paths)))
+
+
+async def _report_root_owned(log: Callable[[str], None]) -> Result:
+    '''Root-owned files where tools write as you. Listed, never changed.'''
+    groups = await _in_pool(lambda: _root_owned(_OWNED_DIRS))
+    if not groups:
+        return Result(note='nothing found')
+    for top, n in sorted(groups.items(), key=lambda kv: -kv[1]):
+        log(f'{n:>7,}  {top.replace(HOME_STR, "~", 1)}')
+    fix = _chown_command(groups)
+    log('fix with:')
+    log(f'  {fix}')
+    total = sum(groups.values())
+    return Result(failed=True, note=f'{total:,} root-owned paths — fix in log',
+                  failed_cmd=fix, failed_tail=[f'{n:,}  {t}' for t, n in groups.items()])
+
+
+# pipx venvs whose Python went away under them (a Homebrew python upgrade)
+# fail every upgrade with "'pip' is a package and cannot be directly
+# executed". Only a reinstall rebuilds the venv.
+_PIPX_DIRS = ('~/.local/pipx', '~/.local/share/pipx')
+_RE_PIPX_FAILED = re.compile(r'following package\(s\) failed to upgrade:\s*(.+)$', re.I)
+
+
+async def _python_upgrade(log: Callable[[str], None]) -> Result:
+    cmds = ([['pipupgrade', '-y', '-u']] if _has('pipupgrade') else []) \
+        + ([['pipx', 'upgrade-all']] if _has('pipx') else []) \
+        + ([['uv', 'tool', 'upgrade', '--all']] if _has('uv') else [])
+    counter = _Count()
+    broken: list[str] = []
+
+    def counted(msg: str) -> None:
+        log(msg)
+        _m_python(msg, counter)
+        if m := _RE_PIPX_FAILED.search(msg):
+            broken.extend(p.strip() for p in m.group(1).split(',') if p.strip())
+
+    total = _Series()
+    notes = []
+    for cmd in cmds:
+        series = await _run_series([cmd], log, counted)
+        if series.failures and cmd == ['pipx', 'upgrade-all'] and broken:
+            # reinstall = uninstall + install: over root-owned files the
+            # uninstall can stop halfway and lose the package. Fix owners first.
+            if await _in_pool(lambda: _root_owned(_PIPX_DIRS)):
+                log('pipx has root-owned files — not reinstalling; see Root-owned Files')
+                notes.append('pipx has root-owned files')
+                broken.clear()
+        if series.failures and cmd == ['pipx', 'upgrade-all'] and broken:
+            log(f'reinstalling {len(broken)} pipx package(s) that failed to upgrade')
+            series = await _run_series([['pipx', 'reinstall', p] for p in broken], log)
+            fixed = len(broken) - series.failures
+            if fixed:
+                notes.append(f'{fixed} pipx venv(s) rebuilt')
+        if series.failures:
+            total.failures += series.failures
+            if not total.cmd:
+                total.cmd, total.tail = series.cmd, series.tail
+    note = ' · '.join([*notes, _fail_note(total)] if total.failures else notes)
+    return Result(pkgs=counter.n, failed=bool(total.failures), note=note,
+                  failed_cmd=total.cmd, failed_tail=total.tail)
+
+
+_RE_RUSTUP_FAILED = re.compile(r'^\s*(\S+) update failed')
+
+
+async def _rust_upgrade(log: Callable[[str], None]) -> Result:
+    '''rustup update, where a nightly that can't update is a note, not a failure.
+
+    Nightlies routinely ship without a component you have installed; rustup
+    then keeps the current one and exits non-zero, which failed the whole task
+    every few days while stable had updated fine.
+    '''
+    counter = _Count()
+    failed: list[str] = []
+
+    def counted(msg: str) -> None:
+        log(msg)
+        _m_rustup(msg, counter)
+        if m := _RE_RUSTUP_FAILED.match(msg):
+            failed.append(m.group(1))
+
+    series = await _run_series([['rustup', 'update']], log, counted)
+    if series.failures and failed and all(t.startswith('nightly') for t in failed):
+        return Result(pkgs=counter.n, note='nightly not updated, kept the current one')
+    return Result(pkgs=counter.n, failed=bool(series.failures), note=_fail_note(series),
+                  failed_cmd=series.cmd, failed_tail=series.tail)
+
+
 # ── Task table ───────────────────────────────────────────────────────────────
 @dataclass(slots=True)
 class Task:
@@ -1424,9 +1574,10 @@ async def _thin_snapshots(log: Callable[[str], None]) -> Result:
     Opt-in (--snapshots) because it throws away the local restore points
     "Enter Time Machine" offers between backups.
     '''
-    if os.geteuid() != 0 and not DRY_RUN:
-        log('tmutil deletelocalsnapshots is root-only — re-run under sudo')
-        return SKIPPED
+    if not SUDO_OK and not DRY_RUN:
+        log('tmutil deletelocalsnapshots is root-only — run tidymac from a '
+            'terminal so sudo can ask for the password')
+        return Result(skipped=True, note='needs sudo')
     dates: list[str] = []
 
     def _collect_dates(msg: str) -> None:
@@ -1439,7 +1590,7 @@ async def _thin_snapshots(log: Callable[[str], None]) -> Result:
         return Result(note='none found')
     failures = 0
     for date in dates:
-        if await _run_cmd(['tmutil', 'deletelocalsnapshots', date], log) != 0:
+        if await _run_cmd(['sudo', '-n', 'tmutil', 'deletelocalsnapshots', date], log) != 0:
             failures += 1
     deleted = len(dates) - failures
     return Result(failed=bool(failures),
@@ -1489,16 +1640,13 @@ ALL_TASKS: list[Task] = [
         _upgrade('omz', 'Oh My Zsh', [['zsh', '-f', str(_OMZ), '-v', 'minimal']],
                  matcher=_m_omz, require=('zsh',), when=_OMZ.is_file()),
         _upgrade('mas', 'Mac App Store', [['mas', 'upgrade']], matcher=_m_mas),
-        _upgrade('python', 'Python tools',
-                 [c for c in ([['pipupgrade', '-y', '-u']] if _has('pipupgrade') else [])
-                  + ([['pipx', 'upgrade-all']] if _has('pipx') else [])
-                  + ([['uv', 'tool', 'upgrade', '--all']] if _has('uv') else [])],
-                 matcher=_m_python, require=('pipx', 'uv', 'pipupgrade'),
-                 locks=('python',)),
+        Task('python', 'Python tools', 'Upgrades', _python_upgrade,
+             timeout=CMD_TIMEOUT, locks=('python',))
+        if any(_has(t) for t in ('pipx', 'uv', 'pipupgrade')) else None,
         _upgrade('node', 'Node globals', [['npm', '-g', 'update']],
                  matcher=_m_npm, locks=('npm',)),
-        _upgrade('rust', 'Rust', [['rustup', 'update']],
-                 matcher=_m_rustup, locks=('rust',)),
+        Task('rust', 'Rust', 'Upgrades', _rust_upgrade,
+             timeout=CMD_TIMEOUT, locks=('rust',)) if _has('rustup') else None,
         _upgrade('ruby', 'Ruby gems', [['gem', 'update', '--system'], ['gem', 'update']],
                  matcher=_m_gem, locks=('gem',)),
         _upgrade('macos', 'macOS updates', [['softwareupdate', '-ia']],
@@ -1773,6 +1921,7 @@ ALL_TASKS: list[Task] = [
     Task('rep_backups',   'iOS Device Backups',       'Report only', _report_ios_backups),
     Task('rep_downloads', 'Big Old Downloads',        'Report only', _report_downloads),
     Task('rep_installers','macOS Installers',         'Report only', _report_installers),
+    Task('rep_rootowned', 'Root-owned Files',         'Report only', _report_root_owned),
 ]
 
 # ── Theme ────────────────────────────────────────────────────────────────────
@@ -2813,6 +2962,38 @@ def _install_agent() -> None:
     print(f'  launchctl bootout gui/{UID}/{AGENT_LABEL}')
 
 
+ROOT_REFUSAL = (
+    'tidymac: don\'t run it under sudo. As root, every upgrade writes root-owned '
+    'files into your home (Homebrew cache, pipx venvs, rustup toolchains, ~/.cache) '
+    'and later runs fail on them. Run it as yourself: --snapshots asks for the '
+    'sudo password once, for tmutil only.')
+
+
+def _authenticate() -> bool:
+    '''Settle SUDO_OK once, before any task starts.
+
+    Children run with stdin on /dev/null and can never prompt, so the one
+    chance to type a password is here, in the foreground. sudo caches the
+    ticket per terminal session, which the sudo children stay in.
+    '''
+    if not _has('sudo'):
+        return False
+    quiet = {'stdin': subprocess.DEVNULL, 'stdout': subprocess.DEVNULL,
+             'stderr': subprocess.DEVNULL}
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        if subprocess.run(['sudo', '-n', 'true'], timeout=10, **quiet).returncode == 0:
+            return True
+    if not sys.stdin.isatty():
+        return False
+    print('tidymac: deleting Time Machine snapshots needs root — sudo asks once, '
+          'for tmutil only, or Ctrl-C to skip them.')
+    try:
+        return subprocess.run(['sudo', '-v']).returncode == 0
+    except KeyboardInterrupt:
+        print()
+        return False
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description='tidymac — macOS upgrade + cleanup.',
@@ -2824,7 +3005,8 @@ def main() -> None:
     parser.add_argument('--clean-only', action='store_true',
                         help='skip every upgrade, only clean')
     parser.add_argument('--snapshots', action='store_true',
-                        help='also delete Time Machine local snapshots (needs sudo)')
+                        help='also delete Time Machine local snapshots '
+                             '(asks for the sudo password once)')
     parser.add_argument('--no-report', action='store_true',
                         help='do not write a JSON run report')
     parser.add_argument('--install-agent', action='store_true',
@@ -2841,9 +3023,12 @@ def main() -> None:
                         help='also delete Claude Code session transcripts older than DAYS')
     args = parser.parse_args()
 
-    global DRY_RUN, WRITE_REPORT, CLAUDE_HISTORY_DAYS
+    global DRY_RUN, WRITE_REPORT, CLAUDE_HISTORY_DAYS, SUDO_OK
     DRY_RUN = args.dry_run
     WRITE_REPORT = not args.no_report
+
+    if os.geteuid() == 0:
+        sys.exit(ROOT_REFUSAL)
 
     if args.install_agent:
         _install_agent()
@@ -2862,6 +3047,8 @@ def main() -> None:
         ALL_TASKS[:] = [t for t in ALL_TASKS if t.subcategory != 'Upgrades']
     if args.snapshots:
         ALL_TASKS.append(_snapshots_task())
+        if not DRY_RUN:
+            SUDO_OK = _authenticate()
     if args.claude_history is not None:
         if args.claude_history < 1:
             parser.error('--claude-history needs at least 1 day')

@@ -61,7 +61,7 @@ tidymac                  # the TUI — upgrade everything, clean everything
 tidymac --dry-run        # size it all up, delete nothing, run no commands
 tidymac --headless       # one line per task, no TUI (for launchd/cron)
 tidymac --clean-only     # skip every upgrade, only clean
-tidymac --snapshots      # also thin Time Machine local snapshots (needs sudo)
+tidymac --snapshots      # also thin Time Machine local snapshots (asks for sudo once)
 tidymac --no-report      # skip the JSON run report
 tidymac --install-agent  # write a weekly launchd agent, then exit
 tidymac --claude-history 90  # also delete Claude Code transcripts older than 90 days
@@ -87,6 +87,9 @@ npm globals, `rustup`, Ruby gems, and macOS software updates. Also
 self-updates Claude Code, Bun and Deno (only copies Homebrew doesn't own),
 mise tools, asdf plugins, gcloud components and VS Code-family extensions.
 `flutter upgrade` is left out on purpose: it can break pinned projects.
+pipx venvs a Python upgrade broke are reinstalled when `pipx upgrade-all`
+fails on them, and a nightly toolchain rustup can't update is a note, not a
+failed task.
 
 **System** — user caches, sandboxed app + group container caches, crash and
 diagnostic reports, saved app state, Trash (including per-volume trashes),
@@ -124,7 +127,9 @@ LibreOffice.
 
 **Report only** — listed, never deleted: `node_modules` in projects untouched
 for 90 days, iPhone/iPad backups, files over 500 MB in `~/Downloads` unopened
-for 30 days, and `Install macOS` installer apps.
+for 30 days, `Install macOS` installer apps, and root-owned files where tools
+write as you (`~/.local`, `~/.cache`, `~/.rustup`, Homebrew…), with the
+`sudo chown` that fixes them.
 
 ---
 
@@ -240,8 +245,12 @@ tidymac deletes regenerable data only, and a few deliberate choices back that:
 - Child processes get `/dev/null` on stdin and their own session, so nothing
   can steal keystrokes from the TUI or hang forever on a prompt.
 
-`--snapshots` is the one flag that needs `sudo`, and it's opt-in for that
-reason. Time Machine local snapshots are not a substitute for your backups, but
+tidymac refuses to run under `sudo`: as root, every upgrade leaves root-owned
+files in your home (the Homebrew cache, pipx venvs, rustup toolchains) and the
+next runs fail on them. `--snapshots` is the one flag that needs root, and it's
+opt-in for that reason: run from a terminal, it asks for the sudo password once
+before the TUI starts and uses it for `tmutil` only. Under launchd it skips
+unless sudo needs no password. Time Machine local snapshots are not a substitute for your backups, but
 deleting them does reduce what you can roll back to locally.
 
 ---
