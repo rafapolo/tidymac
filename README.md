@@ -87,8 +87,8 @@ npm globals, `rustup`, Ruby gems, and macOS software updates. Also
 self-updates Claude Code, Bun and Deno (only copies Homebrew doesn't own),
 mise tools, asdf plugins, gcloud components and VS Code-family extensions.
 `flutter upgrade` is left out on purpose: it can break pinned projects.
-pipx venvs a Python upgrade broke are reinstalled when `pipx upgrade-all`
-fails on them, and a nightly toolchain rustup can't update is a note, not a
+When `pipx upgrade-all` fails on broken venvs, pipx's shared libraries are
+rebuilt and the upgrade retried, and only what still fails is reinstalled; and a nightly toolchain rustup can't update is a note, not a
 failed task.
 
 **System** — user caches, sandboxed app + group container caches, crash and

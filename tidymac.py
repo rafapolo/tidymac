@@ -1314,9 +1314,10 @@ async def _report_root_owned(log: Callable[[str], None]) -> Result:
                   failed_cmd=fix, failed_tail=[f'{n:,}  {t}' for t, n in groups.items()])
 
 
-# pipx venvs whose Python went away under them (a Homebrew python upgrade)
-# fail every upgrade with "'pip' is a package and cannot be directly
-# executed". Only a reinstall rebuilds the venv.
+# pipx venvs fail every upgrade with "'pip' is a package and cannot be
+# directly executed" when pipx's shared pip breaks (a Homebrew python upgrade,
+# a run under sudo). `pipx upgrade-shared` rebuilds it and the retry then
+# works; only what still fails gets the heavier reinstall.
 _PIPX_DIRS = ('~/.local/pipx', '~/.local/share/pipx')
 _RE_PIPX_FAILED = re.compile(r'following package\(s\) failed to upgrade:\s*(.+)$', re.I)
 
@@ -1345,6 +1346,12 @@ async def _python_upgrade(log: Callable[[str], None]) -> Result:
                 log('pipx has root-owned files — not reinstalling; see Root-owned Files')
                 notes.append('pipx has root-owned files')
                 broken.clear()
+        if series.failures and cmd == ['pipx', 'upgrade-all'] and broken:
+            log('rebuilding pipx shared libraries, then retrying')
+            broken.clear()
+            series = await _run_series([['pipx', 'upgrade-shared'], cmd], log, counted)
+            if not series.failures:
+                notes.append('pipx shared libraries rebuilt')
         if series.failures and cmd == ['pipx', 'upgrade-all'] and broken:
             log(f'reinstalling {len(broken)} pipx package(s) that failed to upgrade')
             series = await _run_series([['pipx', 'reinstall', p] for p in broken], log)
