@@ -113,10 +113,11 @@ pub async fn run(tasks: Vec<Task>) -> i32 {
     install_panic_hook();
     let _ = execute!(io::stdout(), ratatui::crossterm::event::EnableMouseCapture);
     IN_TUI.store(true, Ordering::Relaxed);
-    let code = app(&mut terminal, tasks).await;
+    let (code, details) = app(&mut terminal, tasks).await;
     IN_TUI.store(false, Ordering::Relaxed);
     restore();
     ratatui::restore();
+    println!("{details}");
     code
 }
 
@@ -162,7 +163,7 @@ fn spawn_input(tx: mpsc::UnboundedSender<Input>, stop: Arc<AtomicBool>) {
     });
 }
 
-async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
+async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> (i32, String) {
     let state = Arc::new(Mutex::new(State {
         rows: tasks
             .iter()
@@ -222,8 +223,8 @@ async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
     let mut frame_no: usize = 0;
     let mut scroll: i32 = 0;
     let mut running = true;
-    let mut finished = false;
-    let mut exit_code = 0;
+    let exit_code;
+    let mut epilogue: Vec<String> = Vec::new();
 
     loop {
         tokio::select! {
@@ -233,7 +234,11 @@ async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
                 let _ = terminal.draw(|f| draw(f, &s, frame_no, &mut scroll));
             }
             Some(input) = rx.recv() => match input {
-                Input::Quit => break,
+                Input::Quit => {
+                    epilogue.push("interrupted".into());
+                    exit_code = 130;
+                    break;
+                }
                 Input::Scroll(n) => scroll += n,
                 Input::Home => scroll = 0,
                 Input::End => scroll = i32::MAX / 2,
@@ -244,8 +249,7 @@ async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
                 }
             }
         }
-        if !running && !finished {
-            finished = true;
+        if !running {
             // Quitting mid-run still leaves what ran on disk, which is the point.
             stream.close();
             let recs = records.lock().unwrap().clone();
@@ -255,21 +259,14 @@ async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
             let done = if config::dry_run() { "Dry run done" } else { "Done ✓" };
             let path = report::write_report(&recs, &totals);
             let after = crate::platform::after_run(&recs, path.as_deref(), &totals).await;
-            {
-                let mut s = state.lock().unwrap();
-                s.completed = s.rows.len();
-                s.title = if summary.is_empty() { done.into() } else { format!("{done}  ·  {summary}") };
-                let title = s.title.clone();
-                s.push_log(String::new());
-                s.push_log(title);
-                if let Some(p) = &path {
-                    s.push_log(format!("report: {}", p.display()));
-                }
-                for line in after {
-                    s.push_log(line);
-                }
+            epilogue.push(if summary.is_empty() { done.into() } else { format!("{done}  ·  {summary}") });
+            if let Some(p) = &path {
+                epilogue.push(format!("report: {}", p.display()));
             }
+            epilogue.extend(after);
             report::notify(&summary).await;
+            // Everything is done: leave the screen and print the details.
+            break;
         }
     }
     stop.store(true, Ordering::Relaxed);
@@ -277,7 +274,38 @@ async fn app(terminal: &mut DefaultTerminal, tasks: Vec<Task>) -> i32 {
     // Dropping the set cancels whatever still runs, and that kills its
     // children's process groups.
     set.abort_all();
-    exit_code
+    let details = details(&state.lock().unwrap(), &epilogue);
+    (exit_code, details)
+}
+
+/// What stays in the terminal after the TUI closes: every finished task,
+/// grouped like the screen, then the summary lines.
+fn details(s: &State, epilogue: &[String]) -> String {
+    const DIM: &str = "\x1b[2m";
+    const RESET: &str = "\x1b[0m";
+    let mut out = String::new();
+    let mut group = "";
+    for row in &s.rows {
+        let RowState::Done(status) = row.state else { continue };
+        if row.subcategory != group {
+            group = &row.subcategory;
+            out.push_str(&format!("\n\x1b[1m{group}{RESET}\n"));
+        }
+        let (color, dim) = match status {
+            Status::Ok => ("\x1b[32m", ""),
+            Status::Skipped => ("\x1b[90m", DIM),
+            Status::Failed => ("\x1b[33m", ""),
+            _ => ("\x1b[31m", ""),
+        };
+        out.push_str(&format!("  {color}{}{RESET} {dim}{:<NAME_WIDTH$} {}{RESET}\n", status.mark(), row.name, row.result));
+    }
+    let left = s.rows.iter().filter(|r| !matches!(r.state, RowState::Done(_))).count();
+    if left > 0 {
+        out.push_str(&format!("\n{left} tasks did not finish\n"));
+    }
+    out.push('\n');
+    out.push_str(&epilogue.join("\n"));
+    out
 }
 
 fn draw(f: &mut Frame, s: &State, frame_no: usize, scroll: &mut i32) {
