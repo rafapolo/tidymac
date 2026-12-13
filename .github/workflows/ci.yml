@@ -13,7 +13,7 @@ jobs:
         os: [macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -22,6 +22,13 @@ jobs:
       - run: cargo test
       - run: cargo build --release
       # A dry run deletes nothing and runs no commands: it exercises the whole
-      # task table and every filesystem walk on a real machine.
+      # task table and every filesystem walk on a real machine. Exit 1 only
+      # means a task found something to look at (say, root-owned files on the
+      # runner); a crash, timeout or panic (✗) fails the build.
       - name: dry run
-        run: ./target/release/tidymac --headless --dry-run --no-report
+        run: |
+          set +e
+          ./target/release/tidymac --headless --dry-run --no-report | tee out.txt
+          code=${PIPESTATUS[0]}
+          set -e
+          if [ "$code" -gt 1 ] || grep -q '✗' out.txt; then exit 1; fi
