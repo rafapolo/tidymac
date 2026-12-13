@@ -89,6 +89,9 @@ pub async fn execute(
     let start = Instant::now();
     let handle = tokio::spawn((task.f)(log.clone()));
     let abort = handle.abort_handle();
+    // Dropping a JoinHandle detaches its task; this aborts it instead, so a
+    // cancelled execute (quit, Ctrl-C) also drops the task and its children.
+    let _abort_on_drop = AbortOnDrop(abort.clone());
     let outcome = tokio::time::timeout(task.timeout, handle).await;
     let elapsed = start.elapsed().as_secs_f64();
     match outcome {
@@ -123,7 +126,53 @@ pub async fn execute(
     }
 }
 
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Collect the tasks that apply to this machine.
 pub fn collect(tasks: impl IntoIterator<Item = Option<Task>>) -> Vec<Task> {
     tasks.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running(pattern: &str) -> bool {
+        std::process::Command::new("pgrep").args(["-f", pattern]).output().map(|o| o.status.success()).unwrap_or(false)
+    }
+
+    /// A cancelled run must not leave its child processes behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_a_task_kills_its_children() {
+        let marker = format!("31.{}", std::process::id());
+        let m = marker.clone();
+        let task = Task::new("sleep", "sleep", "Test", move |log: Log| {
+            let m = m.clone();
+            async move {
+                crate::cmd::run_cmd(&crate::cmd::argv(&["sleep", &m]), &*log).await;
+                TaskResult::default()
+            }
+        });
+        let locks = Arc::new(LockSet::default());
+        let run = tokio::spawn(async move {
+            let log: Log = Arc::new(|_: &str| {});
+            execute(&task, &locks, log, || {}).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(running(&marker), "the child should be running");
+        run.abort();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if !running(&marker) {
+                return;
+            }
+        }
+        panic!("child still running after the task was cancelled");
+    }
 }

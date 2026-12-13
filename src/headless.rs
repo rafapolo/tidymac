@@ -36,8 +36,23 @@ pub async fn run(tasks: Vec<Task>) -> i32 {
             let _ = out.flush();
         });
     }
-    while set.join_next().await.is_some() {}
+    // Ctrl-C cancels every task, which kills their children's process groups
+    // instead of leaving a brew upgrade running without us.
+    let interrupted = loop {
+        tokio::select! {
+            next = set.join_next() => if next.is_none() { break false },
+            _ = tokio::signal::ctrl_c() => {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                break true;
+            }
+        }
+    };
     stream.close();
+    if interrupted {
+        eprintln!("\ninterrupted");
+        return 130;
+    }
 
     let records = records.lock().unwrap().clone();
     let totals = report::totals(&records, &started, util::disk_free("/").saturating_sub(before));

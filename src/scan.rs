@@ -44,10 +44,12 @@ impl Ent {
 pub fn read_dir(dir: &Path, meta: bool) -> std::io::Result<Vec<Ent>> {
     #[cfg(target_os = "macos")]
     if bulk_enabled() {
-        match bulk::read_dir(dir) {
-            Ok(v) => return Ok(v),
-            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) || e.raw_os_error() == Some(libc::EINVAL) => {}
-            Err(e) => return Err(e),
+        // Any refusal falls back: a volume without bulk support, a walk root
+        // that is itself a symlink (O_NOFOLLOW), one entry whose attributes
+        // can't be read. Reading less than readdir would could make a busy
+        // directory look untouched.
+        if let Ok(v) = bulk::read_dir(dir) {
+            return Ok(v);
         }
     }
     portable_read_dir(dir, meta)
@@ -210,11 +212,14 @@ mod tests {
         fs::write(root.join("big"), vec![7u8; 300_000]).unwrap();
         fs::write(root.join("ünï cödé"), b"x").unwrap();
         std::os::unix::fs::symlink("/nonexistent/target", root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(root.join("sub"), root.join("dirlink")).unwrap();
         let mut a = read_dir(&root, true).unwrap();
         let mut b = portable_read_dir(&root, true).unwrap();
         a.sort_by(|x, y| x.name.cmp(&y.name));
         b.sort_by(|x, y| x.name.cmp(&y.name));
-        assert_eq!(a.len(), 5);
+        assert_eq!(a.len(), 6);
+        let link = a.iter().find(|e| e.name == "dirlink").unwrap();
+        assert_eq!(link.kind, Kind::Symlink, "a link to a directory must never read as one");
         for (x, y) in a.iter().zip(&b) {
             assert_eq!(x.name, y.name);
             assert_eq!(x.kind, y.kind, "{:?}", x.name);

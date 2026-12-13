@@ -417,11 +417,14 @@ mod tests {
     #[test]
     fn purge_never_follows_a_symlink() {
         let root = fixture();
+        // A link to a real directory, deep inside the tree being purged.
+        symlink(root.join("target"), root.join("a/b/escape")).unwrap();
         let t = remove_entry(&root.join("link"));
         assert_eq!(t.files, 1);
         assert!(root.join("target/inner/keep").exists());
         let t = purge_tree(&root.join("a"));
-        assert_eq!((t.files, t.freed), (2, 3));
+        assert_eq!(t.files, 3, "two files and the link itself");
+        assert!(root.join("target/inner/keep").exists(), "purge followed a symlink");
         assert!(!root.join("a").exists());
         fs::remove_dir_all(&root).unwrap();
     }

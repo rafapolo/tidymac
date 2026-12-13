@@ -12,8 +12,9 @@ data they leave behind in `~/Library`.
 Every task is auto-detected: tidymac only shows Cargo if you have `cargo`,
 only shows Brave if Brave is installed. Nothing is hardcoded to a machine.
 
-It's a single Rust binary: a full dry run over a busy home takes about 7 s,
-where the Python version took 26 s (see [the benchmark](docs/benchmark.md)).
+It's a single Rust binary: a full dry run over a busy home typically takes
+7–8 s (up to ~12 s while the disk is busy), where the Python version took
+26 s — 3–4× faster (see [the benchmark](docs/benchmark.md)).
 
 ---
 
