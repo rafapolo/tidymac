@@ -16,34 +16,24 @@ only shows Brave if Brave is installed. Nothing is hardcoded to a machine.
 
 ## Setup
 
-Requires **macOS** and **Python 3.11+**.
-
-### With uv (recommended)
-
-```sh
-git clone https://github.com/rafapolo/tidymac.git
-cd tidymac
-uv tool install .
-```
-
-### With pipx
+One self-contained binary, no runtime to install: **macOS** (Apple silicon or
+Intel) or **Linux**. Grab it from the
+[releases](https://github.com/rafapolo/tidymac/releases), or build it with a
+Rust toolchain (1.88+):
 
 ```sh
 git clone https://github.com/rafapolo/tidymac.git
 cd tidymac
-pipx install .
+cargo install --path .
 ```
 
-Either one puts a `tidymac` command on your PATH.
+That puts a `tidymac` command in `~/.cargo/bin`. On Linux the same build is
+the Linux edition, described [below](#linux-tidy).
 
-### Without installing
-
-```sh
-git clone https://github.com/rafapolo/tidymac.git
-cd tidymac
-pip install textual
-./tidymac.py
-```
+Coming from the Python version? Remove it first, so the old copy doesn't
+shadow the new one on your PATH (`uv tool uninstall tidymac` or
+`pipx uninstall tidymac`), and re-run `tidymac --install-agent` if you use the
+weekly agent, so it points at the new binary.
 
 **First run: use `--dry-run`.** It sizes everything up and deletes nothing, so
 you can see exactly what tidymac would touch on your machine before it does.
@@ -259,7 +249,7 @@ deleting them does reduce what you can roll back to locally.
 
 ## Linux: `tidy`
 
-`tidylinux.py` is the Linux sibling, tuned for Ubuntu: same engine and TUI,
+On Linux the same binary is `tidy`, tuned for Ubuntu: same engine and TUI,
 with a Linux task table.
 
 - **Upgrades** — APT (`full-upgrade`, `autoremove --purge`, residual `rc`
@@ -276,15 +266,18 @@ APT, snaps, firmware, the journal and the `/var` sweep need root. Run from a ter
 sudo password once before the TUI starts; `--no-sudo` skips those tasks
 instead. `--install-agent` writes a weekly systemd user timer.
 
-It ships as one self-contained file (a zipapp with Textual vendored in), so
-the target needs only `python3`:
+The release binary is named `tidy`. Built from source, it installs as
+`tidymac`; rename it if you want the short name:
 
 ```sh
-uv pip install --target build/src --python-version 3.14 \
-    --python-platform x86_64-manylinux_2_28 --only-binary :all: 'textual>=8.2'
-cp tidylinux.py build/src/
-python3 -m zipapp build/src -m tidylinux:main -p '/usr/bin/env python3' -c -o build/tidy
-scp build/tidy host:.local/bin/tidy
+cargo install --path . && mv ~/.cargo/bin/tidymac ~/.cargo/bin/tidy
+```
+
+It's a static binary with no dependencies, so `scp` is enough to put it on a
+server:
+
+```sh
+scp tidy host:.local/bin/tidy
 ```
 
 ---
